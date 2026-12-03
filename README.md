@@ -1,207 +1,291 @@
 # MergeMind
 
-An asynchronous, idempotent AI code-review pipeline for GitHub Pull Requests — built with FastAPI, Celery, Redis, and PostgreSQL, using OpenAI to catch logic bugs generic prompts typically miss.
+An AI-powered pull request review pipeline for GitHub. When a pull request is opened or updated, MergeMind reviews the changed code and posts one structured comment with bugs, security issues and suggested fixes.
 
-## Demo
+[![CI](https://github.com/Vanishagupta18/mergemind/actions/workflows/ci.yml/badge.svg)](https://github.com/Vanishagupta18/mergemind/actions/workflows/ci.yml)
 
-[Watch the Demo](https://drive.google.com/file/d/1ehzNydCVHrrnP9Spo90DaNCP79a1rFFG/view?usp=sharing)
+### [Watch the demo](https://drive.google.com/file/d/1ehzNydCVHrrnP9Spo90DaNCP79a1rFFG/view?usp=sharing)
+
+---
+
+## Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [How it works](#how-it-works)
+- [Example review](#example-review)
+- [Tech stack](#tech-stack)
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [API](#api)
+- [Project structure](#project-structure)
+- [Testing](#testing)
+- [Design decisions](#design-decisions)
+- [Limitations and roadmap](#limitations-and-roadmap)
+- [Author](#author)
+
+---
 
 ## Overview
 
-MergeMind listens for GitHub Pull Request events, fetches and splits the diff per file, runs a language-aware AI review on each file, merges the results, and posts a single structured comment back to the PR — while persisting every review to PostgreSQL for a companion dashboard.
+Manual code review is slow, and small pull requests can wait hours for a first look. Generic "AI, review my code" prompts often make this worse: a vague prompt will say "no issues found" about a function called `add` that actually subtracts.
 
-## Problem
+MergeMind fixes this with an **intent check**. For every function, the model first compares what the name and signature promise with what the body really does, and only then scans for other problems.
 
-Manual PR review is slow and inconsistent: reviewers are busy, obvious logic errors slip through, and small PRs wait hours for a first pass. Generic "AI review my code" tools often make this worse, not better — a vague prompt reviewing a function that silently does the wrong thing frequently reports "no issues found," because nothing in the prompt tells the model to verify behavior against intent.
+MergeMind does the first pass only. It never merges anything, and a human makes the final decision.
 
-## Solution
+## Features
 
-MergeMind automates the *first pass* of review — flagging likely bugs, security issues, and suggested fixes within seconds of a PR being opened or updated — while leaving the actual merge decision to a human. It does not auto-merge, and it is not a replacement for a senior reviewer; it's a fast, consistent first filter.
+- **Intent-checking prompt.** Mismatches between a function's name and its behaviour are flagged as critical.
+- **Language-aware checks.** Python, JavaScript, TypeScript and Java each have their own checklist (for example mutable default arguments in Python, or `==` versus `===` in JavaScript). Other languages use a generic checklist.
+- **Per-file review.** The diff is split by file. Lockfiles, `node_modules` and minified or generated files are skipped. Each file is reviewed on its own, and the results are merged into one report.
+- **No duplicate work.** Every file diff is SHA-256 hashed. An unchanged file is never sent to OpenAI twice, and the same comment is never posted twice.
+- **Safe retries.** Timeouts, rate limits and 5xx errors retry with exponential backoff. Malformed AI output is marked as failed instead of being retried.
+- **Secure webhook.** Requests must carry a valid HMAC-SHA256 signature, and repositories can be allowlisted.
+- **Dashboard.** A Next.js app shows review history, per-repository statistics and a detail page for each review.
+- **Tested.** 38 unit tests run on GitHub Actions for every push and pull request.
 
-## Key Features
-
-- **Intent-checking prompt** — the model explicitly compares what a function's name/signature implies against what its body does, before scanning for anything else. This catches simple-looking but wrong logic (e.g. a function named `add` that subtracts) that generic "find bugs" prompts miss.
-- **Language-aware review checklists** — Python, JavaScript, TypeScript, and Java each get a checklist tuned to that language's real bug patterns (e.g. mutable default arguments in Python, loose equality in JS, `any`-abuse in TypeScript, NPE risk in Java).
-- **Per-file diff analysis** — a multi-file PR is split and each file reviewed independently, then merged into one report.
-- **Idempotent by diff hash** — each file's diff is SHA-256 hashed; re-processing an unchanged file (e.g. a duplicate webhook, or a PR update that only touched one other file) skips the OpenAI call entirely and reuses the stored result.
-- **Duplicate-comment protection** — a hash of the full set of file-diffs in a review batch is tracked separately, so a Celery retry that re-runs the whole task never posts the same GitHub comment twice.
-- **Retry with exponential backoff** — transient OpenAI/GitHub failures (timeouts, rate limits, 5xx) are retried automatically via Celery's native retry mechanism, with full status, retry count, and last-error tracking in Postgres. Non-transient failures (e.g. malformed AI output) are not retried.
-- **HMAC-verified webhooks + repo allowlist** — only signed requests from GitHub, for explicitly approved repositories, are processed.
-- **Dashboard** — a Next.js frontend showing total reviews, per-repo API-call/cache-hit stats, review history, and a detail view per review.
-
-## Architecture
+## How it works
 
 ```mermaid
 flowchart TD
-    A[GitHub PR opened/synchronized] --> B[FastAPI /webhook]
-    B -->|HMAC verified + repo allowlisted| C[Celery task queued]
-    C --> D[Redis broker]
-    D --> E[Celery worker]
-    E --> F[Fetch PR diff via GitHub REST API]
-    F --> G[Split diff per file]
-    G --> H[Filter generated/lockfile/binary files]
-    H --> I[Detect language per file]
-    I --> J[Language-specific OpenAI review]
-    J -->|cache hit?| K[Skip API call, reuse stored result]
-    J --> L[Merge per-file results]
-    K --> L
-    L --> M[Post structured comment to GitHub]
-    L --> N[(PostgreSQL: reviews + stats)]
-    N --> O[Next.js dashboard via REST API]
+    A[Pull request opened or updated] --> B[GitHub webhook]
+    B --> C[FastAPI verifies signature]
+    C --> D[Job queued in Redis]
+    D --> E[Celery worker fetches the diff]
+    E --> F[Split by file and filter]
+    F --> G{Diff already reviewed?}
+    G -->|Yes| H[Reuse saved result]
+    G -->|No| I[Review with GPT-4o-mini]
+    H --> J[Merge results]
+    I --> J
+    I --> K[(PostgreSQL)]
+    J --> L[Post one comment on the PR]
+    K --> M[Next.js dashboard]
 ```
 
-## How It Works
-
-1. A PR is opened, updated, or reopened on an allowlisted GitHub repo.
+1. A pull request is opened, updated or reopened.
 2. GitHub sends a webhook to `POST /webhook`.
-3. The request's `X-Hub-Signature-256` is verified via HMAC-SHA256 before anything else runs.
-4. The `action` and repository are validated against an allowlist.
-5. A Celery task is queued and the webhook returns immediately (no blocking on AI work).
-6. Redis carries the job to a Celery worker process.
-7. The worker fetches the PR's unified diff via the GitHub REST API.
-8. The diff is split into per-file chunks.
-9. Generated files, lockfiles, and known binary/vendor paths are filtered out.
-10. Each remaining file is reviewed individually using a language-specific system prompt.
-11. Files whose diff hash matches a previously completed review are skipped (cache hit).
-12. Per-file JSON results are merged into one report.
-13. The merged review is stored in PostgreSQL, along with per-repo API-call/cache-hit stats.
-14. A structured comment is posted to the GitHub PR (deduplicated at the batch level).
-15. The Next.js dashboard reads review history and stats from the backend's REST API.
+3. FastAPI verifies the `X-Hub-Signature-256` header and checks the repository allowlist.
+4. A Celery task is queued through Redis, and the webhook returns immediately.
+5. The worker downloads the diff, splits it by file and filters out generated files.
+6. Each file is reviewed with a language-specific prompt, unless an identical diff was already reviewed.
+7. The results are stored in PostgreSQL and merged into one report.
+8. One comment is posted on the pull request, and the dashboard reads the stored reviews.
 
-## AI Review Pipeline
+The queue is there because AI reviews are slow and GitHub expects a quick webhook response. The webhook only validates and enqueues. The worker does the heavy work in the background.
 
-Each file is reviewed independently: the diff, PR title, and filename are sent to GPT-4o-mini with a system prompt selected by file extension. The prompt instructs the model to (1) check the function's stated intent against its actual behavior, (2) scan for language-specific issue patterns, (3) scan for general issues (null risks, security, performance, dead code), and (4) return strict JSON with per-issue `confidence` and free-text `reasoning`. Per-file results are merged by category, with an averaged overall score.
+## Example review
 
-**Current limitation:** each file is reviewed using only its own diff — the model does not receive the surrounding file, other changed files' full content, or the rest of the repository. This means cross-file logic errors (e.g. a function call that no longer matches a changed signature elsewhere) are unlikely to be caught. This is a known, deliberate scope boundary, not an oversight.
+This is the comment MergeMind posts on a pull request:
 
-## Tech Stack
+```markdown
+## MergeMind Review
 
-| Technology | Role | Why it's used |
+**Overall Score: 7.0/10**
+
+Files reviewed: `app.py`
+
+### Critical Bugs
+- `app.py` (line 3): Function `divide` does not implement division, the body uses multiplication (Confidence: High)
+
+### Suggested Fixes
+- `app.py` — Change `return a * b` to `return a / b`
+
+---
+Reviewed automatically by MergeMind (GPT-4o-mini)
+```
+
+Security, logic and performance findings appear in their own sections when there are any.
+
+## Tech stack
+
+- **Backend:** Python, FastAPI
+- **Background jobs:** Celery and Redis
+- **AI:** OpenAI GPT-4o-mini with JSON output
+- **Database:** PostgreSQL with SQLAlchemy
+- **Integration:** GitHub REST API and webhooks
+- **Dashboard:** Next.js, React, TypeScript, Tailwind CSS
+- **Tooling:** Docker Compose, pytest, GitHub Actions
+
+## Getting started
+
+### Prerequisites
+
+- Python 3.12 and Node.js 20 or newer
+- Docker
+- An OpenAI API key
+- A GitHub token that can read pull requests and comment on them (a classic token with the `repo` scope is the simplest)
+- [ngrok](https://ngrok.com), to expose your local webhook to GitHub
+
+### 1. Start PostgreSQL and Redis
+
+```bash
+docker compose up -d
+```
+
+PostgreSQL is available on host port `5433`. Redis uses port `6379` by default. If that port is taken, create a `.env` file in the repository root containing `REDIS_PORT=6381`, and use the same port in `REDIS_URL`.
+
+### 2. Set up the backend
+
+```bash
+cd backend
+python -m venv venv
+pip install -r requirements.txt
+```
+
+Activate the virtual environment first (`.\venv\Scripts\activate` on Windows, `source venv/bin/activate` on macOS and Linux). Then copy `.env.example` to `.env` and fill in your values.
+
+### 3. Run the API and the worker
+
+Use two terminals, both inside `backend/`:
+
+```bash
+uvicorn main:app --reload --port 8000
+celery -A worker worker --loglevel=info
+```
+
+On Windows, add `--pool=solo` to the Celery command. The database tables are created automatically on startup. Opening `http://localhost:8000/` should return `{"status": "server is alive"}`.
+
+### 4. Connect GitHub
+
+Expose the API:
+
+```bash
+ngrok http 8000
+```
+
+In your test repository, open **Settings > Webhooks > Add webhook** and set:
+
+- **Payload URL:** `https://<your-ngrok-address>/webhook`
+- **Content type:** `application/json`
+- **Secret:** the same value as `GITHUB_WEBHOOK_SECRET`
+- **Events:** Pull requests
+
+Now open or update a pull request in that repository. The review comment appears after a few seconds.
+
+### 5. Run the dashboard
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+The dashboard runs at `http://localhost:3000` and talks to `http://localhost:8000` in development. For a deployed frontend, set `NEXT_PUBLIC_API_URL`. If the backend is offline, the dashboard shows a saved demo snapshot and labels it clearly. You can regenerate that snapshot with `node scripts/export-demo.mjs` while the backend is running.
+
+### One-command start in VS Code
+
+`.vscode/tasks.json` includes a **Start Project** task (Ctrl+Shift+B) that starts Docker, FastAPI, Celery and ngrok together. It uses Windows paths. The dashboard still needs `npm run dev` in its own terminal.
+
+## Configuration
+
+Backend settings are environment variables. See `backend/.env.example`.
+
+| Variable | Required | Default | Purpose |
+|---|---|---|---|
+| `DATABASE_URL` | Yes | none | PostgreSQL connection string |
+| `REDIS_URL` | Yes | none | Celery broker |
+| `OPENAI_API_KEY` | Yes | none | Used for reviews |
+| `GITHUB_TOKEN` | Yes | none | Fetch diffs and post comments |
+| `GITHUB_WEBHOOK_SECRET` | Yes | none | Shared secret for signature checks |
+| `ALLOWED_REPOS` | Recommended | empty | Comma-separated `owner/repo` list |
+| `FRONTEND_ORIGINS` | No | `http://localhost:3000` | Allowed CORS origins |
+| `MAX_FILES_PER_PR` | No | `10` | Files reviewed per pull request |
+| `MAX_DIFF_CHARS_PER_FILE` | No | `3000` | Diff characters sent per file |
+| `MAX_RETRIES` | No | `3` | Retries for temporary failures |
+| `RETRY_BACKOFF_BASE` | No | `2` | Backoff base in seconds |
+| `OPENAI_TIMEOUT` | No | `30` | OpenAI timeout in seconds |
+
+If `ALLOWED_REPOS` is empty, any repository that sends a valid signature is processed, so set it explicitly. Secrets are read from the environment only, and `.env` is gitignored.
+
+## API
+
+| Method | Path | Description |
 |---|---|---|
-| Python / FastAPI | Webhook receiver + dashboard API | Async-native, handles concurrent webhooks without blocking |
-| Celery + Redis | Background job queue | Decouples slow AI analysis from GitHub's webhook timeout window |
-| OpenAI GPT-4o-mini | Diff analysis | Structured JSON output, strong cost-to-quality ratio for this task |
-| PostgreSQL + SQLAlchemy | Persistence | Relational schema for reviews/stats, JSON columns for flexible AI output |
-| GitHub REST API + Webhooks | Integration | Fetches diffs, posts comments; webhook delivery is signature-verified |
-| Next.js + React + TypeScript | Dashboard | Review history, per-repo stats, review detail views |
-| Tailwind CSS | Dashboard styling | |
-| Docker Compose | Local dev | Reproducible Postgres + Redis without manual setup |
+| POST | `/webhook` | GitHub pull request events (signature required) |
+| GET | `/` | Health check |
+| GET | `/api/stats` | Totals and the 10 most recent reviews |
+| GET | `/api/repos` | Per-repository statistics |
+| GET | `/api/reviews` | The latest 100 reviews |
+| GET | `/api/reviews/{id}` | One review with the full AI output |
 
-## Project Structure
+## Project structure
 
 ```
 mergemind/
 ├── backend/
-│   ├── main.py              # FastAPI: webhook receiver + dashboard REST API
-│   ├── worker.py            # Celery task: fetch, filter, split, review, merge, post
-│   ├── openai_client.py     # OpenAI call with intent-checking system prompt
-│   ├── language_prompts.py  # Per-language review checklists
-│   ├── diff_parser.py       # Splits a unified diff into per-file chunks
-│   ├── file_filters.py      # Skips lockfiles/generated/vendor paths
-│   ├── idempotency.py       # SHA-256 diff + batch hashing
-│   ├── github_client.py     # Diff fetch + comment posting
-│   ├── models.py            # SQLAlchemy schema (reviews, comment batches, stats)
-│   ├── test_diff_parser.py  # Manual verification script
-│   ├── test_prompt.py       # Manual verification script
-│   └── requirements.txt
-├── frontend/
-│   ├── app/page.tsx              # Dashboard overview
-│   ├── app/reviews/page.tsx      # Review history list
-│   ├── app/reviews/[id]/page.tsx # Review detail
-│   ├── app/repos/page.tsx        # Per-repo stats
-│   └── components/ui/            # Shared UI components
-├── docker-compose.yml        # PostgreSQL + Redis
-└── README.md
+│   ├── main.py              # FastAPI: webhook and dashboard API
+│   ├── worker.py            # Celery task: fetch, filter, review, merge, post
+│   ├── openai_client.py     # OpenAI call
+│   ├── language_prompts.py  # Intent-check prompt and language checklists
+│   ├── diff_parser.py       # Splits a diff into per-file chunks
+│   ├── file_filters.py      # Skips lockfiles, vendor and generated files
+│   ├── idempotency.py       # Diff and batch hashing
+│   ├── github_client.py     # Fetch diffs, format and post comments
+│   ├── models.py            # Database schema
+│   ├── tests/               # pytest suite
+│   ├── test_diff_parser.py  # Manual script
+│   └── test_prompt.py       # Manual script (calls OpenAI)
+├── frontend/                # Next.js dashboard
+├── .github/workflows/       # CI
+└── docker-compose.yml       # PostgreSQL and Redis
 ```
-
-## Screenshots
-
-### 1. Dashboard Overview
-![Dashboard Overview](./docs/screenshots/dashboard-overview.png)
-*Total reviews, API calls, cache hits, and recent PR reviews at a glance.*
-
-### 2. GitHub Pull Request
-![GitHub PR](./docs/screenshots/github-pr.png)
-*A real PR with multiple changed files, prior to review completion.*
-
-### 3. AI Review Posted on GitHub
-![AI Review Comment](./docs/screenshots/ai-review-comment.png)
-*The structured MergeMind comment posted directly on the PR.*
-
-### 4. Review Detail
-![Review Detail](./docs/screenshots/review-detail.png)
-*Full breakdown: critical bugs, suggested fixes, confidence, and line references.*
-
-### 5. Review History
-![Review History](./docs/screenshots/review-history.png)
-*Searchable history of every review across connected repos.*
-
-### 6. Deployment Architecture
-![Deployment Architecture](./docs/screenshots/deployment-architecture.png)
-*Railway services (FastAPI, Celery worker, Postgres, Redis) alongside the Vercel-hosted frontend.*
-
-## Example Review
-
-> **🤖 MergeMind Review** — Overall Score: 7.0/10
->
-> **🚨 Critical Bugs**
-> `app.py` — Function `divide` does not implement division; the body uses multiplication instead. *(Confidence: High)*
->
-> **💡 Suggested Fixes**
-> Change `return a * b` to `return a / b`
-
-## Security
-
-- Webhook requests are verified via HMAC-SHA256 against `X-Hub-Signature-256`, using a shared secret — unsigned or forged requests are rejected before any processing.
-- Repositories are explicitly allowlisted via an environment variable; PRs from non-allowlisted repos are ignored.
-- `OPENAI_API_KEY` and `GITHUB_TOKEN` are read from environment variables only, never committed (`.env` is gitignored).
-- The OpenAI client is lazily initialized, so a missing key fails loudly only when a review is attempted, not by crashing the whole service at startup.
-
-## Reliability
-
-- Celery + Redis decouple slow AI analysis from GitHub's webhook response window.
-- Transient failures (OpenAI timeouts/rate limits, GitHub 5xx/timeouts) are retried automatically with exponential backoff via Celery's native `self.retry`; non-transient failures (e.g. malformed JSON from the model) are marked failed rather than retried.
-- Every review attempt is tracked through an explicit status lifecycle (`pending → processing → retrying → completed/failed`) with retry count and last error persisted.
-- Diff-hash caching means repeat processing of unchanged files never re-calls OpenAI.
-- A separate batch-hash prevents the same merged comment from being posted twice, even if the underlying Celery task retries.
 
 ## Testing
 
-Two manual verification scripts are included (`test_diff_parser.py`, `test_prompt.py`) — run directly and inspected by hand; there is no automated assertion-based test suite or CI pipeline at this time.
+```bash
+cd backend
+pip install pytest
+pytest
+```
 
-## Deployment / Demo Status
+The 38 unit tests need no database, Redis, OpenAI key or network. They cover:
 
-MergeMind was deployed and tested end-to-end during development, including a live GitHub webhook pointed at a Railway-hosted backend and a Vercel-hosted dashboard. The continuously running AI backend is currently not maintained as a public service because each review consumes paid OpenAI API credits. The recorded demonstration captures the working end-to-end workflow, and the complete implementation is available in this repository.
+- diff parsing and file filtering
+- diff and batch hashing
+- prompt and language selection
+- GitHub client error handling
+- pull request comment formatting
+- a regression test that the full diff is never truncated before it is split by file
 
-## Current Limitations
+GitHub Actions runs them on every push and pull request. End-to-end behaviour was checked against a separate test repository with intentionally planted bugs: [codereview-test](https://github.com/Vanishagupta18/codereview-test).
 
-- The AI reviews each file's diff in isolation — it does not receive the rest of the repository or other files' full content, so cross-file logic errors are unlikely to be caught.
-- Diff content is truncated for very large PRs/files, which can reduce review quality on unusually large changes.
-- Severity is expressed by issue category (critical/logic/security/performance), not a fine-grained per-issue severity field.
-- Supported languages are Python, JavaScript, TypeScript, and Java; other languages fall back to a generic checklist.
-- No automated test suite or CI pipeline yet.
-- The backend is not continuously deployed (see above).
+## Design decisions
 
-## Future Improvements
+- **Queue instead of inline processing.** The webhook stays fast, and slow or failing AI calls cannot affect the web server.
+- **Two levels of idempotency.** The per-file diff hash avoids paying for the same AI call twice. The per-batch hash avoids posting the same comment twice when a task retries.
+- **Retry only temporary failures.** Timeouts, rate limits and server errors usually succeed later. Broken JSON from the model would likely repeat, so it is marked as failed and the other files still get reviewed.
+- **Clear status lifecycle.** Each file review moves through `pending`, `processing`, `retrying` and then `completed` or `failed`, with the retry count and last error saved.
+- **Limits applied after the split.** The full diff is fetched first, then each file is capped, so later files are not silently dropped.
+- **Lazy OpenAI client.** A missing API key fails clearly when a review starts, instead of crashing the whole service at startup.
+- **Read-only dashboard API.** Only GET requests are allowed, and only from the configured frontend origins.
 
-- Repository-aware context retrieval (RAG) so reviews can reference related files, not just the changed diff
-- Richer inline, line-level GitHub review comments instead of one summary comment
-- Broader language support
-- Automated test suite + CI
-- Multi-user auth for a real multi-team dashboard
+## Limitations and roadmap
 
-## Learning / Engineering Highlights
+Current limitations:
 
-- Designed an event-driven, queue-based architecture (webhook → Redis → Celery) specifically to keep GitHub's webhook response fast while slow AI work happens asynchronously.
-- Diagnosed a real failure mode in generic LLM prompting (missed logic bugs) and fixed it with an explicit intent-verification step in the prompt — validated against planted bugs, not just assumed.
-- Built idempotency at two levels (per-file diff hash, per-batch comment hash) to make retries and duplicate webhooks safe by construction rather than by luck.
-- Implemented Celery's native retry mechanism with exponential backoff, scoped only to genuinely transient exceptions — verified via induced failure testing, not just written and assumed correct.
-- Connected a persistence layer and REST API to a separately deployed Next.js dashboard, debugging real cross-service issues (CORS, port mismatches, container concurrency limits) along the way.
+- Each file is reviewed from its own diff only, so mistakes that span several files are unlikely to be caught.
+- Diffs are capped per file and per pull request, which can lower quality on very large changes.
+- A file that still fails after retries is recorded as failed and left out of the comment.
+- Findings are grouped by category instead of carrying a separate severity field.
+- The Celery worker flow is not covered by automated tests yet.
+- The backend is not hosted continuously, because every review uses paid OpenAI credits. It was deployed on Railway with the dashboard on Vercel and tested end to end. The demo video shows the full flow.
+
+Planned next:
+
+- Repository-aware context, so reviews can reference related files
+- Inline, line-level review comments on GitHub
+- More languages
+- Integration tests for the worker, and CI for the frontend
+- Multi-user authentication for the dashboard
 
 ## Author
 
-Built by **Vanisha** — B.Tech CSE student, exploring full-stack + AI engineering.
+Built by **Vanisha**, a B.Tech Computer Science student interested in full-stack and AI engineering.
+
+GitHub: [@Vanishagupta18](https://github.com/Vanishagupta18)
 
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+MIT. See [LICENSE](./LICENSE).
