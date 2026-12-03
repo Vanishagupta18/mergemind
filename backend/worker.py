@@ -54,10 +54,6 @@ def process_pr(self, repo: str, pr_number: int, pr_title: str):
         for f in files:
             truncated_diff = f["diff_text"][:MAX_DIFF_CHARS_PER_FILE]
             diff_hash = hash_diff(truncated_diff)
- 
-            print(f"--- DEBUG: diff sent for {f['filename']} ---")
-            print(repr(truncated_diff))
-            print("--- END DEBUG ---")
 
             all_diff_hashes.append(diff_hash)
 
@@ -199,7 +195,10 @@ def merge_reviews(results: list[dict]) -> dict:
             note["file"] = filename
             merged["maintainability_notes"].append(note)
         merged["positive_observations"].extend(r.get("positive_observations", []))
-        merged["suggested_fixes"].extend(r.get("suggested_fixes", []))
+        for fix in r.get("suggested_fixes", []):
+            if isinstance(fix, dict):
+                fix["file"] = filename
+            merged["suggested_fixes"].append(fix)
 
     merged["overall_score"] = round(sum(scores) / len(scores), 1)
     return merged
