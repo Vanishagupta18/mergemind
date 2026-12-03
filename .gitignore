@@ -1,5 +1,16 @@
+# secrets / env
+.env
+.env.*
+!.env.example
+
+# python
 backend/venv/
-backend/__pycache__/
-backend/.env
+**/__pycache__/
 *.pyc
+.pytest_cache/
+
+# node
 node_modules/
+
+# nested test repo (lives in its own repository, see README)
+codereview-test/
